@@ -147,7 +147,7 @@ details.tbl summary{font-size:12px;color:var(--navy2);cursor:pointer;margin-top:
 // ===== 設定 =====
 const API = 'https://script.google.com/macros/s/AKfycbyfDBAk1eBG12qK4-k27-xAR-A6r6E8Xhifpw1J--qJi-TM1QT9blM0uyj65KDrjAPRHQ/exec'; // Apps Script「ふたりの資産ノート API」（suns.s.n.13.4869）。2026-12-08 旧URLが404になったため差し替え
 const KEY_STORE = 'assetHome.key';
-const APP_VERSION = '2026-12-08.1';
+const APP_VERSION = '2026-12-08.2';
 const CATEGORY_ORDER = ['国内株式','投資信託(成長)','投資信託(つみたて)','米国株式等'];
 
 // ===== 小道具 =====
@@ -599,7 +599,8 @@ function viewInput(){
   }
   $('#app').innerHTML = heroHTML() + `<main>
     ${head}
-    <section class="card"><h2>スクショから読み取る（SBI証券）</h2>
+    <!-- 2026-12-08 誤読が多いため非表示（コードは残置）。取り込みはチャットにスクショ→Claudeが反映する運用へ -->
+    <section class="card" hidden><h2>スクショから読み取る（SBI証券）</h2>
       <p class="note">アプリの「資産 → 保有一覧」（投資信託・国内株式）のスクショを選んでください。複数枚まとめて選べます。読み取りはこのスマホの中だけで行い、画像は外に送りません。</p>
       <input type="file" id="ocrFile" accept="image/*" multiple hidden>
       <button class="btn ghost" id="ocrBtn" type="button">スクショを選ぶ</button>
