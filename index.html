@@ -145,9 +145,9 @@ details.tbl summary{font-size:12px;color:var(--navy2);cursor:pointer;margin-top:
 <script>
 'use strict';
 // ===== 設定 =====
-const API = 'https://script.google.com/macros/s/AKfycbzjxfSIXy5CjbfkSkjsjqaPKwG6ndCYKPTKPIGTAmyrTgHGlPYBSTFucoDluu6ZCJikuQ/exec';
+const API = 'https://script.google.com/macros/s/AKfycbyfDBAk1eBG12qK4-k27-xAR-A6r6E8Xhifpw1J--qJi-TM1QT9blM0uyj65KDrjAPRHQ/exec'; // Apps Script「ふたりの資産ノート API」（suns.s.n.13.4869）。2026-12-08 旧URLが404になったため差し替え
 const KEY_STORE = 'assetHome.key';
-const APP_VERSION = '2026-10-19.9';
+const APP_VERSION = '2026-12-08.1';
 const CATEGORY_ORDER = ['国内株式','投資信託(成長)','投資信託(つみたて)','米国株式等'];
 
 // ===== 小道具 =====
@@ -184,23 +184,38 @@ function setKey(k){ try { localStorage.setItem(KEY_STORE, k); } catch(e){} }
 function clearKey(){ try { localStorage.removeItem(KEY_STORE); } catch(e){} }
 
 // ===== API =====
-async function apiGet(key){
-  const res = await fetch(`${API}?key=${encodeURIComponent(key)}&t=${Date.now()}`, {redirect:'follow'});
-  if (!res.ok) throw new Error('通信エラー (' + res.status + ')');
-  const j = await res.json();
-  if (j.error) throw new Error(j.error);
+// 失敗の原因を種類で分ける。kind: auth / network / timeout / offline / server / format / locked / busy / setup
+class ApiError extends Error { constructor(kind, msg, hint=''){ super(msg); this.kind = kind; this.hint = hint; } }
+const HINT_DEPLOY = 'Apps Scriptのウェブアプリが無効になっているか、アクセス設定が「全員」になっていない可能性があります（キーの間違いではありません）。';
+async function apiCall(body){
+  if (navigator.onLine === false) throw new ApiError('offline', 'オフラインです', '電波の良い場所で、もう一度試してください。');
+  let res;
+  try {
+    // キーはURLに載せず本文で送る（履歴やログに残さないため）
+    res = await fetch(API, {method:'POST', redirect:'follow', cache:'no-store',
+      headers:{'Content-Type':'text/plain;charset=utf-8'},
+      body: JSON.stringify({...body, key:getKey()}), signal: AbortSignal.timeout(30000)});
+  } catch(e){
+    if (e.name === 'TimeoutError' || e.name === 'AbortError') throw new ApiError('timeout', 'サーバーの応答が30秒以内に返りませんでした', '時間をおいて、もう一度試してください。');
+    // Safari の「Load failed」／Chrome の「Failed to fetch」はここに来る
+    throw new ApiError('network', 'サーバーに届きませんでした（' + e.message + '）', '通信状態に問題がなければ、' + HINT_DEPLOY);
+  }
+  if (!res.ok) throw new ApiError('server', 'サーバーエラー（HTTP ' + res.status + '）', res.status === 404 ? HINT_DEPLOY : '時間をおいて、もう一度試してください。');
+  let j;
+  try { j = await res.json(); } catch(e){ throw new ApiError('format', 'サーバーの応答がデータではありません', HINT_DEPLOY); }
+  if (j.ok === false || j.error){
+    const kind = {UNAUTHORIZED:'auth', LOCKED:'locked', BUSY:'busy', CONFLICT:'busy', NOT_SETUP:'setup'}[j.code] || 'server';
+    throw new ApiError(kind, j.error || 'サーバーでエラーが発生しました', kind === 'auth' ? 'キーを確認して入れ直してください。' : '');
+  }
   return j;
 }
+async function apiGet(){ return apiCall({action:'load'}); }
 async function apiPost(body){
-  const res = await fetch(API, {method:'POST', redirect:'follow',
-    headers:{'Content-Type':'text/plain;charset=utf-8'},
-    body: JSON.stringify({...body, key:getKey()})});
-  if (!res.ok) throw new Error('通信エラー (' + res.status + ')');
-  const j = await res.json();
-  if (j.error) throw new Error(j.error);
-  if (!j.ok) throw new Error('保存に失敗しました');
+  const j = await apiCall(body);
+  if (!j.ok) throw new ApiError('server', '保存に失敗しました');
   return j;
 }
+const errText = e => e.message + (e.hint ? '　' + e.hint : '');
 
 // ===== 状態 =====
 const S = { data:null, tab:'home', draft:null, dirty:false, charts:[], inputMonth:null };
@@ -284,20 +299,36 @@ async function boot(){
   if (!key) return renderGate();
   busy(true);
   try {
-    S.data = normalize(await apiGet(key));
+    S.data = normalize(await apiGet());
     S.draft = null; S.dirty = false;
     renderTabs(); render();
   } catch(e){
-    renderGate(e.message);
+    // キーが違うときだけ入力画面に戻す。通信・サーバーの問題では、保存済みのキーを残したまま原因を表示する
+    if (e.kind === 'auth') renderGate(errText(e)); else renderError(e);
   } finally { busy(false); }
 }
 async function reload(msg){
   busy(true);
-  try { S.data = normalize(await apiGet(getKey())); S.draft = null; S.dirty = false; render(); if (msg) toast(msg); }
-  catch(e){ toast('再読み込み失敗：' + e.message, true); }
+  try { S.data = normalize(await apiGet()); S.draft = null; S.dirty = false; render(); if (msg) toast(msg); }
+  catch(e){ toast('再読み込み失敗：' + errText(e), true); }
   finally { busy(false); }
 }
 
+function renderError(e){
+  $('#tabs').hidden = true;
+  destroyCharts();
+  $('#app').innerHTML = `
+  <div class="gate">
+    <h1 style="font-size:22px;margin:0 0 6px">夫婦の資産管理</h1>
+    <p class="minus"><b>${esc(e.message)}</b></p>
+    ${e.hint ? `<p>${esc(e.hint)}</p>` : ''}
+    <p>アクセスキーはこの端末に保存されたままです。入れ直す必要はありません。</p>
+    <button class="btn" id="retryBtn" type="button">もう一度読み込む</button>
+    <button class="btn ghost" id="rekeyBtn" type="button" style="margin-top:10px">キーを入れ直す</button>
+  </div>`;
+  $('#retryBtn').onclick = () => boot();
+  $('#rekeyBtn').onclick = () => renderGate();
+}
 function renderGate(err){
   $('#tabs').hidden = true;
   destroyCharts();
@@ -689,7 +720,7 @@ async function commitPast(){
   try {
     await apiPost({action:'saveSnapshot', doc:{id:cur, date:cur+'-01', cash, invest}});
     busy(false); await reload(`${ymLabel(cur)}分を記録しました`);
-  } catch(e){ busy(false); toast('保存に失敗：' + e.message, true); }
+  } catch(e){ busy(false); toast('保存に失敗：' + errText(e), true); }
 }
 async function commit(){
   const D = ensureDraft(), cur = S.inputMonth || ym(new Date());
@@ -706,7 +737,7 @@ async function commit(){
     await reload(`${ymLabel(cur)}分を反映しました`);
   } catch(e){
     busy(false);
-    toast('保存に失敗：' + e.message + '（入力内容は残っています）', true);
+    toast('保存に失敗：' + errText(e) + '（入力内容は残っています）', true);
   }
 }
 
@@ -763,7 +794,7 @@ function viewSettings(){
     });
     busy(true, '保存中…');
     try { await apiPost({action:'saveAssumptions', data:next}); busy(false); await reload('設定を保存しました'); }
-    catch(err){ busy(false); toast('保存に失敗：' + err.message, true); }
+    catch(err){ busy(false); toast('保存に失敗：' + errText(err), true); }
   };
   $('#shareLink').onclick = async () => {
     const url = location.origin + location.pathname + '#key=' + encodeURIComponent(getKey());
@@ -929,7 +960,7 @@ function viewExit(){
     e.preventDefault(); readForm();
     busy(true, '保存中…');
     try { await apiPost({action:'saveAssumptions', data:draft}); busy(false); await reload('出口戦略の前提を保存しました'); }
-    catch(err){ busy(false); toast('保存に失敗：' + err.message, true); }
+    catch(err){ busy(false); toast('保存に失敗：' + errText(err), true); }
   };
   drawExit(draft);
 }
@@ -1016,7 +1047,7 @@ function drawExit(a){
     if (!confirm(`ホームの目標を「${man(goal)}（${sid.slice(0,4)}年から${years}年後）」に変えますか？`)) return;
     busy(true, '保存中…');
     try { await apiPost({action:'saveAssumptions', data:{...a, goal, goalYears:years}}); busy(false); await reload('目標金額を更新しました'); }
-    catch(err){ busy(false); toast('保存に失敗：' + err.message, true); }
+    catch(err){ busy(false); toast('保存に失敗：' + errText(err), true); }
   };
 }
 
