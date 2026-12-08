@@ -147,7 +147,7 @@ details.tbl summary{font-size:12px;color:var(--navy2);cursor:pointer;margin-top:
 // ===== 設定 =====
 const API = 'https://script.google.com/macros/s/AKfycbyfDBAk1eBG12qK4-k27-xAR-A6r6E8Xhifpw1J--qJi-TM1QT9blM0uyj65KDrjAPRHQ/exec'; // Apps Script「ふたりの資産ノート API」（suns.s.n.13.4869）。2026-12-08 旧URLが404になったため差し替え
 const KEY_STORE = 'assetHome.key';
-const APP_VERSION = '2026-12-08.5';
+const APP_VERSION = '2026-12-08.6';
 const CATEGORY_ORDER = ['国内株式','投資信託(成長)','投資信託(つみたて)','米国株式等'];
 
 // ===== 小道具 =====
@@ -273,7 +273,7 @@ function project(a, from, months, withDips, opts={}){
     cash *= 1 + mc; inv *= 1 + mi;
     if (N){ N.val *= 1 + mi; N.taxVal *= 1 + mi; }
     if (opts.crashes && opts.crashes.includes(id)){ inv *= 1 - CRASH; if (N){ N.val *= 1 - CRASH; N.taxVal *= 1 - CRASH; } }
-    let surplus = num(a.husbandIncome) + num(a.wifeIncome) - num(a.monthlyExpense);
+    let surplus = num(a.husbandIncome) + num(a.wifeIncome) - monthlyOut(a);
     if (bm.includes(m)) surplus += num(a.bonus);
     const f = stopped ? 0 : fixed;
     addInv(f);                                  // 固定積立は最優先
@@ -518,7 +518,7 @@ function viewPortfolio(){
 
 // 実績と前提の比較：隣り合う月の記録（取得額つき）から、実際に貯めた額と運用損益を分ける
 function savingsCheck(a, snaps){
-  const bm = bonusMonths(a), base = num(a.husbandIncome) + num(a.wifeIncome) - num(a.monthlyExpense);
+  const bm = bonusMonths(a), base = num(a.husbandIncome) + num(a.wifeIncome) - monthlyOut(a);
   const rows = [];
   for (let i = 1; i < snaps.length; i++){
     const p = snaps[i-1], c = snaps[i];
@@ -793,6 +793,15 @@ async function commit(){
   }
 }
 
+// ===== 時々かかる固定費（年払い・数年ごと。毎月の支出とは別に月割りで足す） =====
+const ANNUAL_DEFAULT = [['固定資産税',140000,1],['自動車税（2台）',0,1],['車検（2台）',0,2],['自動車保険（2台）',0,1]];
+function annualItems(a){
+  try { const x = JSON.parse(a.annualFixed || 'null'); if (Array.isArray(x)) return x.map(i => ({name:String(i.name||''), amount:num(i.amount), every:Math.max(1, num(i.every)||1)})); } catch(e){}
+  return ANNUAL_DEFAULT.map(([name, amount, every]) => ({name, amount, every}));
+}
+const annualMonthly = a => annualItems(a).reduce((s,i) => s + i.amount / i.every / 12, 0);
+const monthlyOut = a => num(a.monthlyExpense) + annualMonthly(a);   // 予測に使う支出（毎月＋時々の固定費の月割り）
+
 // ===== 設定 =====
 const SETTINGS = [
   ['収入・支出', [
@@ -819,6 +828,15 @@ function viewSettings(){
         <span class="${t==='yen'?'yen':t==='pct'?'yen pct':''}"><input name="${k}" data-t="${t}" ${t==='date'?'type="date"':'type="text"'}
           inputmode="${t==='pct'?'decimal':t==='months'?'text':'numeric'}" value="${esc(val(k,t))}"></span></label>`).join('')}
     </section>`).join('')}
+    <section class="card"><h2>時々かかる固定費</h2>
+      <p class="note">税金・車検・保険など、毎月ではないが必ずかかる支出。「月次支出」とは別に、月割りして予測に足します</p>
+      <div id="afList"></div>
+      <button class="btn ghost" id="afAdd" type="button" style="margin-top:8px">＋ 項目を追加</button>
+      <table class="num" style="margin-top:10px"><tbody>
+        <tr><td>月割りの合計</td><td id="afMonthly"></td></tr>
+        <tr><td>予測に使う毎月の支出<div class="cat">月次支出＋月割り</div></td><td id="afTotal"></td></tr>
+      </tbody></table>
+    </section>
     <button class="btn" type="submit">設定を保存</button>
     </form>
     <section class="card" style="margin-top:14px"><h2>共有・端末</h2>
@@ -829,6 +847,29 @@ function viewSettings(){
     </section>
   </main>`;
   bindHero();
+  // 時々かかる固定費の一覧（行の追加・削除。保存は「設定を保存」でまとめて行う）
+  let af = annualItems(a);
+  const afRow = (i, x) => `<div class="af-row" data-i="${i}" style="display:grid;grid-template-columns:1fr 104px 56px 28px;gap:6px;align-items:center;margin:6px 0">
+      <input data-af="name" type="text" value="${esc(x.name)}" placeholder="項目名" aria-label="項目名" style="text-align:left;font-size:13px;padding-left:8px">
+      <span class="yen"><input data-af="amount" type="text" inputmode="numeric" value="${Math.round(x.amount).toLocaleString('ja-JP')}" aria-label="金額"></span>
+      <span style="display:flex;align-items:center;gap:2px"><input data-af="every" type="text" inputmode="numeric" value="${x.every}" aria-label="何年ごと" style="width:34px;text-align:right"><small>年</small></span>
+      <button type="button" data-af="del" aria-label="削除" style="border:0;background:transparent;color:var(--minus);font-size:18px">×</button></div>`;
+  const afSum = () => {
+    const m = af.reduce((s,i) => s + num(i.amount) / Math.max(1, num(i.every)||1) / 12, 0);
+    $('#afMonthly').textContent = yen(m);
+    $('#afTotal').textContent = yen(num($('#setForm input[name="monthlyExpense"]').value) + m);
+  };
+  const afDraw = () => { $('#afList').innerHTML = `<div style="display:grid;grid-template-columns:1fr 104px 56px 28px;gap:6px;font-size:11px;color:var(--muted)"><span>項目</span><span>1回の金額</span><span>何年ごと</span><span></span></div>` + af.map((x,i) => afRow(i,x)).join(''); afSum(); };
+  afDraw();
+  $('#afList').addEventListener('input', e => {
+    const row = e.target.closest('.af-row'); if (!row) return;
+    const x = af[+row.dataset.i], k = e.target.dataset.af;
+    x[k] = k === 'name' ? e.target.value : num(e.target.value); afSum();
+  });
+  $('#afList').addEventListener('focusout', e => { if (e.target.dataset.af === 'amount') e.target.value = Math.round(num(e.target.value)).toLocaleString('ja-JP'); });
+  $('#afList').addEventListener('click', e => { if (e.target.dataset.af === 'del'){ af.splice(+e.target.closest('.af-row').dataset.i, 1); afDraw(); } });
+  $('#afAdd').onclick = () => { af.push({name:'', amount:0, every:1}); afDraw(); };
+  $('#setForm input[name="monthlyExpense"]').addEventListener('input', afSum);
   $('#setForm').querySelectorAll('input[data-t="yen"]').forEach(inp => {
     inp.addEventListener('focus', () => { inp.value = String(num(inp.value)); inp.select(); });
     inp.addEventListener('blur', () => { inp.value = Math.round(num(inp.value)).toLocaleString('ja-JP'); });
@@ -844,6 +885,7 @@ function viewSettings(){
       else if (t==='date') next[k] = inp.value;
       else next[k] = num(inp.value);
     });
+    next.annualFixed = JSON.stringify(af.filter(x => String(x.name).trim() || num(x.amount)).map(x => ({name:String(x.name).trim(), amount:Math.round(num(x.amount)), every:Math.max(1, Math.round(num(x.every))||1)})));
     busy(true, '保存中…');
     try { await apiPost({action:'saveAssumptions', data:next}); busy(false); await reload('設定を保存しました'); }
     catch(err){ busy(false); toast('保存に失敗：' + errText(err), true); }
