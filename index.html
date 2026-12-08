@@ -147,7 +147,7 @@ details.tbl summary{font-size:12px;color:var(--navy2);cursor:pointer;margin-top:
 // ===== 設定 =====
 const API = 'https://script.google.com/macros/s/AKfycbyfDBAk1eBG12qK4-k27-xAR-A6r6E8Xhifpw1J--qJi-TM1QT9blM0uyj65KDrjAPRHQ/exec'; // Apps Script「ふたりの資産ノート API」（suns.s.n.13.4869）。2026-12-08 旧URLが404になったため差し替え
 const KEY_STORE = 'assetHome.key';
-const APP_VERSION = '2026-12-08.4';
+const APP_VERSION = '2026-12-08.5';
 const CATEGORY_ORDER = ['国内株式','投資信託(成長)','投資信託(つみたて)','米国株式等'];
 
 // ===== 小道具 =====
@@ -864,7 +864,7 @@ const EXIT_DEFAULTS = {
   exitHusbandPension:0, exitHusbandPensionAge:65, exitWifePension:0, exitWifePensionAge:65,
   exitHusbandGross:null, exitWifeGross:null, exitHusbandWorkStart:22, exitWifeWorkStart:22, exitWageGrowth:0.01,
   exitPensionTaxRate:0.12, exitPensionSlide:0,
-  exitWithdrawalRate:0.04, exitWithdrawTaxRate:0.10, exitInflation:0.02, exitBuffer:0,
+  exitWithdrawalRate:0.04, exitWithdrawTaxRate:0.10, exitInflation:0.02, exitBuffer:0, exitLoanBalance:0,
   exitStopInvestAge:null, exitNisaCap:18000000, exitNisaUsed:null,
 };
 const EXIT_FIELDS = [
@@ -895,7 +895,8 @@ const EXIT_FIELDS = [
     ['exitNisaCap','NISAの生涯枠（世帯）','yen','1人1,800万円。夫婦2人とも使うなら3,600万円'],
     ['exitNisaUsed','NISAで使った枠（取得額）','yen','初期値は保有銘柄のNISA分の取得額合計。超えた分は課税口座として税を計算']]],
   ['追加の余裕資金', [
-    ['exitBuffer','余裕資金（一括で確保）','yen','介護・住宅修繕・緊急資金など']]],
+    ['exitBuffer','余裕資金（一括で確保）','yen','介護・住宅修繕・緊急資金など'],
+    ['exitLoanBalance','リタイア時の住宅ローン残高','yen','リタイアした年に一括返済する想定（その年の金額）']]],
 ];
 function exitParams(a){
   const p = {};
@@ -971,8 +972,9 @@ function calcExit(a){
     if (y < fullYear) bridge += Math.max(0, need - G) * gross;   // 空白期間に上乗せで必要な分
     rows.push({year:y, hAge:y-hb, wAge:y-wb, pension:Math.min(P, E), work, withdraw:need, bridge:y < fullYear});
   }
-  const real = core + bridge + p.exitBuffer;
   const inf = Math.pow(1 + p.exitInflation, yrs);
+  const loanReal = num(p.exitLoanBalance) / inf;           // ローン残高はリタイア時の金額で入力 → 今の価値に直す
+  const real = core + bridge + p.exitBuffer + loanReal;
   // 今の積立ペースでの予測（リタイア時点）
   const snaps = S.data.snapshots, last = snaps[snaps.length-1];
   const startM = (startId(a).slice(5) || '07');
@@ -1002,7 +1004,7 @@ function calcExit(a){
     const out = []; let emptyAge = null, taxPaid = 0;
     for (const row of rows){
       const f = Math.pow(1 + p.exitInflation, row.year - thisYear);
-      let need = row.withdraw * f;                       // その年に資産から出す額（名目）
+      let need = row.withdraw * f + (row.year === retireYear ? num(p.exitLoanBalance) : 0); // その年に資産から出す額（名目）。初年はローン一括返済
       const c = Math.min(cash, need); cash -= c; need -= c;          // 現金から
       if (need > 0 && tv > 0){                                       // 次に課税口座（利益に約20%）
         const g = Math.max(0, (tv - tp) / tv), gross = Math.min(tv, need / (1 - g*TAX));
@@ -1023,7 +1025,7 @@ function calcExit(a){
   return {p, E, Pfull, G, core, bridge, real, nominal:real*inf, inf, yrs, retireYear, fullYear,
     bridgeYears:Math.max(0, fullYear - retireYear), rows, wRetireYear, hEst, wEst, hPen, wPen,
     hSrc:p.exitHusbandPension > 0 ? '定期便' : '概算', wSrc:p.exitWifePension > 0 ? '定期便' : '概算', fA, fB, extraMonthly, hAge:thisYear-hb, wAge:thisYear-wb,
-    stopYear, endB, nisaFullId, life, fC, lifeC};
+    stopYear, endB, nisaFullId, life, fC, lifeC, loanReal};
 }
 
 function viewExit(){
@@ -1102,7 +1104,8 @@ function drawExit(a){
         ${line('④ 取り崩し用の資産', yen(r.core), `③÷取り崩し率${pct(r.p.exitWithdrawalRate)}、税${pct(r.p.exitWithdrawTaxRate,0)}を上乗せ`)}
         ${line('⑤ 年金が出るまでの空白期間', yen(r.bridge), r.bridgeYears ? `${r.retireYear}〜${r.fullYear-1}年の${r.bridgeYears}年分` : '空白期間なし')}
         ${line('⑥ 追加の余裕資金', yen(r.p.exitBuffer))}
-      </tbody><tfoot><tr><td>目標額（④＋⑤＋⑥）</td><td>${yen(r.real)}</td></tr></tfoot></table>
+        ${line('⑦ 住宅ローンの一括返済', yen(r.loanReal), r.p.exitLoanBalance ? `${r.retireYear}年の残高${man(r.p.exitLoanBalance)}を今の価値に直した額` : '残高を入れると加算')}
+      </tbody><tfoot><tr><td>目標額（④〜⑦）</td><td>${yen(r.real)}</td></tr></tfoot></table>
     </section>
     <section class="card">
       <h2>今のペースで届くか</h2>
