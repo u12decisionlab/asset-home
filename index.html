@@ -147,7 +147,7 @@ details.tbl summary{font-size:12px;color:var(--navy2);cursor:pointer;margin-top:
 // ===== 設定 =====
 const API = 'https://script.google.com/macros/s/AKfycbyfDBAk1eBG12qK4-k27-xAR-A6r6E8Xhifpw1J--qJi-TM1QT9blM0uyj65KDrjAPRHQ/exec'; // Apps Script「ふたりの資産ノート API」（suns.s.n.13.4869）。2026-12-08 旧URLが404になったため差し替え
 const KEY_STORE = 'assetHome.key';
-const APP_VERSION = '2026-12-08.2';
+const APP_VERSION = '2026-12-08.3';
 const CATEGORY_ORDER = ['国内株式','投資信託(成長)','投資信託(つみたて)','米国株式等'];
 
 // ===== 小道具 =====
@@ -241,7 +241,8 @@ function dateStr(v){ const t = String(v || ''); if (/T/.test(t)){ const d = new 
 function startId(a){ return dateStr(a.startDate).slice(0,7) || (S.data.snapshots[0]?.id) || ym(new Date()); }
 
 // ===== 予測計算 =====
-function project(a, from, months, withDips){
+// opts.stopId：この月より後は積立をやめる（余りは現金へ）。opts.nisa：{cap, used, val, taxPrin, taxVal} でNISA枠と課税口座を追跡
+function project(a, from, months, withDips, opts={}){
   const mi = Math.pow(1 + num(a.returnRate), 1/12) - 1;
   const mc = Math.pow(1 + num(a.cashRate), 1/12) - 1;
   const fixed = num(a.fixedSP500) + num(a.fixedNASDAQ);
@@ -249,17 +250,35 @@ function project(a, from, months, withDips){
   const dipEvery = Math.round(num(a.dipEveryYears) * 12), dip = num(a.dipAmount);
   const sid = startId(a);
   let cash = from.cash, inv = from.invest;
+  const N = opts.nisa ? {...opts.nisa} : null;  // val：NISAの評価額、taxVal/taxPrin：課税口座の評価額/元本
+  if (N){ N.val = inv - N.taxVal; }
+  const addInv = c => {                         // 投資に入れる。NISA枠を超えた分は課税口座へ
+    inv += c;
+    if (!N) return;
+    const room = Math.max(0, N.cap - N.used), toN = Math.min(c, room);
+    N.used += toN; N.val += toN; N.taxPrin += c - toN; N.taxVal += c - toN;
+  };
+  const takeInv = x => {                        // 投資から取り崩す（課税口座から先に）
+    inv -= x;
+    if (!N) return;
+    const t = Math.min(x, N.taxVal);
+    if (N.taxVal > 0) N.taxPrin *= (N.taxVal - t) / N.taxVal;
+    N.taxVal -= t; N.val -= x - t;
+  };
   const out = [];
   for (let k = 1; k <= months; k++){
     const id = addMonths(from.id, k), m = Number(id.slice(5));
+    const stopped = opts.stopId && id > opts.stopId;
     cash *= 1 + mc; inv *= 1 + mi;
+    if (N){ N.val *= 1 + mi; N.taxVal *= 1 + mi; }
     let surplus = num(a.husbandIncome) + num(a.wifeIncome) - num(a.monthlyExpense);
     if (bm.includes(m)) surplus += num(a.bonus);
-    inv += fixed;                               // 固定積立は最優先
-    const rest = surplus - fixed;
+    const f = stopped ? 0 : fixed;
+    addInv(f);                                  // 固定積立は最優先
+    const rest = surplus - f;
     if (rest >= 0){
-      const toCash = cash < cap ? Math.min(rest, cap - cash) : 0;
-      cash += toCash; inv += rest - toCash;
+      const toCash = stopped ? rest : (cash < cap ? Math.min(rest, cap - cash) : 0);
+      cash += toCash; addInv(rest - toCash);
     } else {
       cash += rest;                             // 足りない分は現金から
     }
@@ -267,8 +286,8 @@ function project(a, from, months, withDips){
       const since = monthsBetween(sid, id);
       if (since > 0 && since % dipEvery === 0) cash -= dip;
     }
-    if (cash < 0){ inv += cash; cash = 0; }     // 現金が足りなければ投資から
-    out.push({id, cash, invest:inv, total:cash+inv});
+    if (cash < 0){ takeInv(-cash); cash = 0; }  // 現金が足りなければ投資から
+    out.push({id, cash, invest:inv, total:cash+inv, ...(N ? {nisa:{...N}} : {})});
   }
   return out;
 }
@@ -814,6 +833,7 @@ const EXIT_DEFAULTS = {
   exitHusbandGross:null, exitWifeGross:null, exitHusbandWorkStart:22, exitWifeWorkStart:22, exitWageGrowth:0.01,
   exitPensionTaxRate:0.12, exitPensionSlide:0,
   exitWithdrawalRate:0.04, exitWithdrawTaxRate:0.10, exitInflation:0.02, exitBuffer:0,
+  exitStopInvestAge:null, exitNisaCap:18000000, exitNisaUsed:null,
 };
 const EXIT_FIELDS = [
   ['家族とリタイア', [
@@ -821,6 +841,7 @@ const EXIT_FIELDS = [
     ['exitRetireAge','夫のリタイア年齢','int'],
     ['exitWifeRetireAge','妻のリタイア年齢','int','初期値は夫と同じ年にリタイア'],
     ['exitWifeWorkIncome','夫のリタイア後も妻が働く間の手取り（月）','yen','初期値は設定の妻の手取り'],
+    ['exitStopInvestAge','積立をやめる年齢（夫）','int','初期値はリタイア年齢。やめた後の余りは現金に貯める（リタイア年齢より後にはできない）'],
     ['exitEndAge','何歳まで計算するか（夫）','int']]],
   ['老後の年間支出（今の価値）', [
     ['exitMonthlyLiving','毎月の生活費','yen','初期値は設定の「世帯 月次支出」'], ['exitAnnualExtra','年間の特別支出','yen','旅行・車・家電・帰省など']]],
@@ -838,6 +859,9 @@ const EXIT_FIELDS = [
     ['exitWithdrawalRate','取り崩し率（年）','pct','初期値4%'],
     ['exitWithdrawTaxRate','取り崩し時の税率（実効）','pct','NISAは0%。課税口座は利益に20.315%'],
     ['exitInflation','インフレ率（年）','pct']]],
+  ['NISA', [
+    ['exitNisaCap','NISAの生涯枠（世帯）','yen','1人1,800万円。夫婦2人とも使うなら3,600万円'],
+    ['exitNisaUsed','NISAで使った枠（取得額）','yen','初期値は保有銘柄のNISA分の取得額合計。超えた分は課税口座として税を計算']]],
   ['追加の余裕資金', [
     ['exitBuffer','余裕資金（一括で確保）','yen','介護・住宅修繕・緊急資金など']]],
 ];
@@ -854,7 +878,17 @@ function exitParams(a){
   if (p.exitWifeRetireAge === null) p.exitWifeRetireAge = hb0 ? hb0 + p.exitRetireAge - wb0 : p.exitRetireAge;
   if (p.exitWifeWorkIncome === null) p.exitWifeWorkIncome = num(a.wifeIncome);
   if (p.exitWifeGross === null) p.exitWifeGross = Math.round(num(a.wifeIncome)*12 / 0.78 / 10000) * 10000;
+  if (p.exitStopInvestAge === null) p.exitStopInvestAge = p.exitRetireAge;
+  p.exitStopInvestAge = Math.min(p.exitStopInvestAge, p.exitRetireAge);
+  if (p.exitNisaUsed === null) p.exitNisaUsed = Math.round(nisaHoldings().cost);
   return p;
+}
+// 今の保有のうちNISA口座の分と課税口座の分（銘柄の「預り」がNISA以外なら課税口座とみなす）
+function nisaHoldings(){
+  const hs = (S.data && S.data.holdings) || [];
+  const isTax = h => h.account && !/NISA/i.test(h.account);
+  const sumBy = (f, k) => hs.filter(f).reduce((s,h) => s + num(h[k]), 0);
+  return {cost:sumBy(h => !isTax(h), 'cost'), taxVal:sumBy(isTax, 'value'), taxPrin:sumBy(isTax, 'cost')};
 }
 
 // 年金の概算（2025年度の制度で計算。今の価値）
@@ -911,19 +945,49 @@ function calcExit(a){
   const snaps = S.data.snapshots, last = snaps[snaps.length-1];
   const startM = (startId(a).slice(5) || '07');
   const retireId = `${retireYear}-${startM}`;
-  let fA = totals().total, fB = fA;
+  const stopYear = hb + p.exitStopInvestAge, stopId = `${stopYear}-${startM}`;
+  const nh = nisaHoldings();
+  const nisa0 = {cap:p.exitNisaCap, used:p.exitNisaUsed, taxVal:nh.taxVal, taxPrin:nh.taxPrin};
+  let fA = totals().total, fB = fA, endB = null, nisaFullId = null;
   if (last){
     const m = monthsBetween(last.id, retireId), base = {id:last.id, cash:last.cash, invest:last.invest};
     fA = fB = last.cash + last.invest;
-    if (m > 0){ fA = project(a, base, m, false).pop().total; fB = project(a, base, m, true).pop().total; }
+    if (m > 0){
+      fA = project(a, base, m, false, {stopId, nisa:nisa0}).pop().total;
+      const pb = project(a, base, m, true, {stopId, nisa:nisa0});
+      endB = pb[pb.length-1]; fB = endB.total;
+      const hit = pb.find(x => x.nisa.used >= x.nisa.cap - 1); nisaFullId = hit ? hit.id : null;
+    }
   }
-  // 不足を埋める追加積立（月額・名目、想定利回りで複利）
-  const short = Math.max(0, real*inf - fB), n = Math.max(1, monthsBetween(ym(now), retireId));
+  if (!endB){ const N = {...nisa0, val:fB - totals().cash - nisa0.taxVal}; endB = {cash:totals().cash, invest:fB - totals().cash, total:fB, nisa:N}; }
+  // リタイア後の年ごとの残高（波を考慮した予測から出発。名目で計算し、今の価値に直して表示）
+  const life = (() => {
+    const mi = num(a.returnRate), mc = num(a.cashRate), TAX = 0.20315;
+    let cash = endB.cash, nv = endB.nisa ? endB.nisa.val : endB.invest, tv = endB.nisa ? endB.nisa.taxVal : 0, tp = endB.nisa ? endB.nisa.taxPrin : 0;
+    const out = []; let emptyAge = null, taxPaid = 0;
+    for (const row of rows){
+      const f = Math.pow(1 + p.exitInflation, row.year - thisYear);
+      let need = row.withdraw * f;                       // その年に資産から出す額（名目）
+      const c = Math.min(cash, need); cash -= c; need -= c;          // 現金から
+      if (need > 0 && tv > 0){                                       // 次に課税口座（利益に約20%）
+        const g = Math.max(0, (tv - tp) / tv), gross = Math.min(tv, need / (1 - g*TAX));
+        const net = gross * (1 - g*TAX); tp *= (tv - gross) / tv; tv -= gross; need -= net; taxPaid += gross - net;
+      }
+      if (need > 0){ const x = Math.min(nv, need); nv -= x; need -= x; }  // 最後にNISA（非課税）
+      if (need > 1 && emptyAge === null) emptyAge = row.hAge;
+      cash *= 1 + mc; nv *= 1 + mi; tv *= 1 + mi;
+      out.push({year:row.year, hAge:row.hAge, real:(cash + nv + tv) / f, nisaReal:nv / f, taxReal:tv / f, cashReal:cash / f});
+    }
+    return {out, emptyAge, taxPaid};
+  })();
+  // 不足を埋める追加積立（月額・名目、想定利回りで複利。積立をやめる月まで）
+  const short = Math.max(0, real*inf - fB), n = Math.max(1, monthsBetween(ym(now), stopId));
   const r = Math.pow(1 + num(a.returnRate), 1/12) - 1;
   const extraMonthly = short > 0 ? (r > 0 ? short * r / (Math.pow(1+r, n) - 1) : short / n) : 0;
   return {p, E, Pfull, G, core, bridge, real, nominal:real*inf, inf, yrs, retireYear, fullYear,
     bridgeYears:Math.max(0, fullYear - retireYear), rows, wRetireYear, hEst, wEst, hPen, wPen,
-    hSrc:p.exitHusbandPension > 0 ? '定期便' : '概算', wSrc:p.exitWifePension > 0 ? '定期便' : '概算', fA, fB, extraMonthly, hAge:thisYear-hb, wAge:thisYear-wb};
+    hSrc:p.exitHusbandPension > 0 ? '定期便' : '概算', wSrc:p.exitWifePension > 0 ? '定期便' : '概算', fA, fB, extraMonthly, hAge:thisYear-hb, wAge:thisYear-wb,
+    stopYear, endB, nisaFullId, life};
 }
 
 function viewExit(){
@@ -1006,14 +1070,26 @@ function drawExit(a){
     </section>
     <section class="card">
       <h2>今のペースで届くか</h2>
-      <p class="note">「設定」の積立・利回りの前提で、${r.retireYear}年時点を予測（${r.retireYear}年の金額）</p>
+      <p class="note">「設定」の積立・利回りの前提で、${r.retireYear}年時点を予測（${r.retireYear}年の金額）。積立は${r.stopYear}年（${r.p.exitStopInvestAge}歳）まで${r.p.exitStopInvestAge < r.p.exitRetireAge ? '、その後リタイアまでの余りは現金に貯める' : ''}</p>
       <table class="num"><tbody>
         ${line('目標額', man(r.nominal))}
         ${line('予測（順調）', man(r.fA), '', okA?'plus':'minus')}
         ${line('予測（波を考慮）', man(r.fB), '', okB?'plus':'minus')}
-        ${line('不足を埋める追加積立', r.extraMonthly > 0 ? '月 ' + yen(r.extraMonthly) : '不要', r.extraMonthly > 0 ? '波を考慮した予測が基準' : '', r.extraMonthly > 0 ? 'minus' : 'plus')}
+        ${line('不足を埋める追加積立', r.extraMonthly > 0 ? '月 ' + yen(r.extraMonthly) : '不要', r.extraMonthly > 0 ? `波を考慮した予測が基準。${r.stopYear}年まで` : '', r.extraMonthly > 0 ? 'minus' : 'plus')}
+        ${line('NISA枠を使い切る時期', r.nisaFullId ? r.nisaFullId.replace('-', '年') + '月' : '積立終了まで使い切らない', `生涯枠${man(r.p.exitNisaCap)}・使用済み${man(r.p.exitNisaUsed)}。売却で枠が戻る分は見ていない`)}
+        ${r.endB && r.endB.nisa ? line('リタイア時の内訳（波を考慮）', `NISA ${man(r.endB.nisa.val)}／課税 ${man(r.endB.nisa.taxVal)}／現金 ${man(r.endB.cash)}`) : ''}
       </tbody></table>
       <button class="btn ghost" id="applyGoal" type="button">この目標額をホームの目標にする</button>
+    </section>
+    <section class="card">
+      <h2>リタイア後の資産残高（今の価値）</h2>
+      <p class="note">波を考慮した予測から出発。毎年の不足分を「現金 → 課税口座（利益に約20%の税）→ NISA」の順に取り崩し、残りは設定の利回りで運用する想定</p>
+      <div class="grid2" style="margin:0 0 10px">
+        <div class="kpi" style="box-shadow:none;background:var(--chip)"><div class="k">資産がもつ年齢（夫）</div><div class="v num ${r.life.emptyAge ? 'minus' : 'plus'}">${r.life.emptyAge ? r.life.emptyAge + '歳で不足' : r.p.exitEndAge + '歳まで足りる'}</div></div>
+        <div class="kpi" style="box-shadow:none;background:var(--chip)"><div class="k">${r.p.exitEndAge}歳時点の残り</div><div class="v num">${man(Math.max(0, r.life.out.length ? r.life.out[r.life.out.length-1].real : 0))}</div><div class="d">取り崩しの税 計${man(r.life.taxPaid)}（名目）</div></div>
+      </div>
+      ${legendHTML([[C.invest,'NISA'],[C.c4,'課税口座'],[C.cash,'現金']])}
+      <div class="chart" style="height:220px"><canvas id="cExitLife" aria-label="リタイア後の資産残高"></canvas></div>
     </section>
     <section class="card">
       <h2>年金の概算の内訳（額面・年額）</h2>
@@ -1041,6 +1117,14 @@ function drawExit(a){
     options:{interaction:{mode:'index', intersect:false},
       plugins:{tooltip:{callbacks:{title:items => { const x = rows[items[0].dataIndex]; return `${x.year}年 夫${x.hAge}歳・妻${x.wAge}歳${x.bridge?'（空白期間）':''}`; },
         label:ctx => ` ${ctx.dataset.label}：${man(ctx.parsed.y)}`}}},
+      scales:{x:{stacked:true, grid:{display:false}, ticks:{maxTicksLimit:8, maxRotation:0}}, y:{stacked:true, ticks:{callback:manTick, maxTicksLimit:5}}}}});
+  const lf = r.life.out;
+  mkChart('cExitLife', {type:'bar', data:{labels:lf.map(x => `${x.hAge}歳`), datasets:[
+      {label:'NISA', data:lf.map(x=>Math.max(0,x.nisaReal)), backgroundColor:C.invest, maxBarThickness:18},
+      {label:'課税口座', data:lf.map(x=>Math.max(0,x.taxReal)), backgroundColor:C.c4, maxBarThickness:18},
+      {label:'現金', data:lf.map(x=>Math.max(0,x.cashReal)), backgroundColor:C.cash, maxBarThickness:18}]},
+    options:{interaction:{mode:'index', intersect:false},
+      plugins:{tooltip:{callbacks:{title:items => `${lf[items[0].dataIndex].year}年（夫${lf[items[0].dataIndex].hAge}歳）`, label:ctx => ` ${ctx.dataset.label}：${man(ctx.parsed.y)}`}}},
       scales:{x:{stacked:true, grid:{display:false}, ticks:{maxTicksLimit:8, maxRotation:0}}, y:{stacked:true, ticks:{callback:manTick, maxTicksLimit:5}}}}});
   $('#applyGoal').onclick = async () => {
     const sid = startId(a), years = Math.max(1, Number(r.retireYear) - Number(sid.slice(0,4)));
