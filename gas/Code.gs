@@ -16,13 +16,13 @@
  */
 
 const APP = 'asset-home';
-const VERSION = '3.0.0';
+const VERSION = '3.1.0';
 // データ用スプレッドシート（suns.s.n.13.4869 所有「ふたりの資産ノート データ」）。IDは秘密情報ではない
 const SHEET_ID = '12VXbsiTzNypDLLbg52dKlStbvWRUjY8c6Z8NuhwzE3k';
 const SHEETS = {
   app_cash: ['owner', 'label', 'value', 'extra'],
   app_holdings: ['id', 'name', 'category', 'code', 'value', 'cost', 'asOf', 'extra'],
-  app_snapshots: ['id', 'date', 'cash', 'invest', 'updatedAt'],
+  app_snapshots: ['id', 'date', 'cash', 'invest', 'updatedAt', 'cost'],
   app_assumptions: ['key', 'value'],
   app_history: ['time', 'action', 'revision', 'before'],
 };
@@ -160,13 +160,23 @@ function readAll() {
     cash: rows('app_cash').filter(function (r) { return r.owner !== '' || r.label !== ''; }).map(withExtra),
     holdings: rows('app_holdings').filter(function (r) { return r.id !== ''; }).map(withExtra),
     snapshots: rows('app_snapshots').filter(function (r) { return r.id !== ''; }).map(function (r) {
-      return { id: month(r.id), date: month(r.date || r.id) + '-01', cash: Number(r.cash) || 0, invest: Number(r.invest) || 0 };
+      const o = { id: month(r.id), date: month(r.date || r.id) + '-01', cash: Number(r.cash) || 0, invest: Number(r.invest) || 0 };
+      if (r.cost !== '' && r.cost !== undefined && isFinite(Number(r.cost))) o.cost = Number(r.cost); // 投資の取得額合計（貯蓄実績の計算用）
+      return o;
     }),
     assumptions: assumptions,
   };
 }
 
+/** 列が増えたときに見出しを補う（既存データはそのまま） */
+function ensureHeader(name) {
+  const sh = book().getSheetByName(name), want = SHEETS[name];
+  const have = sh.getRange(1, 1, 1, want.length).getValues()[0];
+  if (want.some(function (h, i) { return have[i] !== h; })) sh.getRange(1, 1, 1, want.length).setValues([want]).setFontWeight('bold');
+}
+
 function rows(name) {
+  if (name === 'app_snapshots') ensureHeader(name);
   const values = book().getSheetByName(name).getDataRange().getValues();
   const head = values.shift();
   return values.map(function (v) {
@@ -216,10 +226,11 @@ function saveSnapshot(body) {
   const id = month(d.id || d.date || '');
   if (!/^\d{4}-\d{2}$/.test(id)) throw codeError('BAD_REQUEST', '月の形式が不正です');
   const cash = amount(d.cash, '現金合計'), invest = amount(d.invest, '投資合計');
+  const cost = (d.cost === undefined || d.cost === null || d.cost === '') ? '' : amount(d.cost, '取得額合計');
   backup('saveSnapshot');
   const snaps = rows('app_snapshots').filter(function (r) { return r.id !== '' && month(r.id) !== id; })
-    .map(function (r) { return [month(r.id), month(r.date || r.id) + '-01', Number(r.cash) || 0, Number(r.invest) || 0, String(r.updatedAt || '')]; });
-  snaps.push([id, id + '-01', cash, invest, new Date().toISOString()]);
+    .map(function (r) { return [month(r.id), month(r.date || r.id) + '-01', Number(r.cash) || 0, Number(r.invest) || 0, String(r.updatedAt || ''), r.cost === undefined ? '' : r.cost]; });
+  snaps.push([id, id + '-01', cash, invest, new Date().toISOString(), cost]);
   snaps.sort(function (a, b) { return a[0] < b[0] ? -1 : 1; });
   writeRows('app_snapshots', snaps);
   return done();

@@ -22,6 +22,7 @@ function makeSheet(name) {
       clearContent() { for (let i = 0; i < nr; i++) if (data[r - 1 + i]) for (let j = 0; j < nc; j++) data[r - 1 + i][c - 1 + j] = ''; return this; },
       setNumberFormat(f) { for (let j = 0; j < nc; j++) fmt[c + j] = f; return this; },
       setFontWeight() { return this; },
+      getValues() { const o = []; for (let i = 0; i < nr; i++){ const row = []; for (let j = 0; j < nc; j++) row.push((data[r-1+i]||[])[c-1+j] ?? ''); o.push(row); } return o; },
     }),
   };
   return sh;

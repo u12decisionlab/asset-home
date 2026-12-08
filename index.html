@@ -147,7 +147,7 @@ details.tbl summary{font-size:12px;color:var(--navy2);cursor:pointer;margin-top:
 // ===== 設定 =====
 const API = 'https://script.google.com/macros/s/AKfycbyfDBAk1eBG12qK4-k27-xAR-A6r6E8Xhifpw1J--qJi-TM1QT9blM0uyj65KDrjAPRHQ/exec'; // Apps Script「ふたりの資産ノート API」（suns.s.n.13.4869）。2026-12-08 旧URLが404になったため差し替え
 const KEY_STORE = 'assetHome.key';
-const APP_VERSION = '2026-12-08.3';
+const APP_VERSION = '2026-12-08.4';
 const CATEGORY_ORDER = ['国内株式','投資信託(成長)','投資信託(つみたて)','米国株式等'];
 
 // ===== 小道具 =====
@@ -242,8 +242,9 @@ function startId(a){ return dateStr(a.startDate).slice(0,7) || (S.data.snapshots
 
 // ===== 予測計算 =====
 // opts.stopId：この月より後は積立をやめる（余りは現金へ）。opts.nisa：{cap, used, val, taxPrin, taxVal} でNISA枠と課税口座を追跡
+// opts.rate：利回りの上書き（悲観シナリオ用）、opts.crashes：この月に投資が30%下がる（月IDの配列）
 function project(a, from, months, withDips, opts={}){
-  const mi = Math.pow(1 + num(a.returnRate), 1/12) - 1;
+  const mi = Math.pow(1 + (opts.rate ?? num(a.returnRate)), 1/12) - 1;
   const mc = Math.pow(1 + num(a.cashRate), 1/12) - 1;
   const fixed = num(a.fixedSP500) + num(a.fixedNASDAQ);
   const cap = num(a.cashCap), bm = bonusMonths(a);
@@ -271,6 +272,7 @@ function project(a, from, months, withDips, opts={}){
     const stopped = opts.stopId && id > opts.stopId;
     cash *= 1 + mc; inv *= 1 + mi;
     if (N){ N.val *= 1 + mi; N.taxVal *= 1 + mi; }
+    if (opts.crashes && opts.crashes.includes(id)){ inv *= 1 - CRASH; if (N){ N.val *= 1 - CRASH; N.taxVal *= 1 - CRASH; } }
     let surplus = num(a.husbandIncome) + num(a.wifeIncome) - num(a.monthlyExpense);
     if (bm.includes(m)) surplus += num(a.bonus);
     const f = stopped ? 0 : fixed;
@@ -291,6 +293,9 @@ function project(a, from, months, withDips, opts={}){
   }
   return out;
 }
+// 悲観シナリオの前提：利回り年2%、3年後に一度−30%、出口戦略ではリタイア1年前にももう一度−30%
+const BAD_RATE = 0.02, CRASH = 0.30;
+const badOpts = (a, last, extra=[]) => ({rate:Math.min(BAD_RATE, num(a.returnRate)), crashes:[addMonths(last.id, 36), ...extra]});
 function monthsBetween(a, b){ const [y1,m1]=a.split('-').map(Number), [y2,m2]=b.split('-').map(Number); return (y2-y1)*12 + (m2-m1); }
 
 // ===== 起動 =====
@@ -511,6 +516,20 @@ function viewPortfolio(){
       scales:{x:{ticks:{callback:manTick, maxTicksLimit:4}}, y:{grid:{display:false}, ticks:{autoSkip:false, font:{size:10.5}}}}}});
 }
 
+// 実績と前提の比較：隣り合う月の記録（取得額つき）から、実際に貯めた額と運用損益を分ける
+function savingsCheck(a, snaps){
+  const bm = bonusMonths(a), base = num(a.husbandIncome) + num(a.wifeIncome) - num(a.monthlyExpense);
+  const rows = [];
+  for (let i = 1; i < snaps.length; i++){
+    const p = snaps[i-1], c = snaps[i];
+    if (monthsBetween(p.id, c.id) !== 1 || p.cost == null || c.cost == null) continue;
+    const saved = (c.cash - p.cash) + (c.cost - p.cost), market = (c.invest - p.invest) - (c.cost - p.cost);
+    rows.push({id:c.id, saved, market, assumed: base + (bm.includes(Number(c.id.slice(5))) ? num(a.bonus) : 0)});
+  }
+  const avg = k => rows.length ? rows.reduce((s,x) => s + x[k], 0) / rows.length : 0;
+  return {rows, avgSaved:avg('saved'), avgAssumed:avg('assumed'), assumedMonthly:base};
+}
+
 function viewTrend(){
   const C = COL(), a = S.data.assumptions, snaps = S.data.snapshots;
   // 年次：各年の最後の記録
@@ -525,26 +544,38 @@ function viewTrend(){
   const N = labels.length - 1, goal = num(a.goal);
   const target = labels.map((_,i) => startVal + (goal - startVal) * i / N);
   const last = snaps[snaps.length-1];
-  let p1 = [], p2 = [], endA = null, endB = null;
+  let p1 = [], p2 = [], p3 = [], endA = null, endB = null, endC = null;
   if (last && last.id <= endId){
     const remain = monthsBetween(last.id, endId);
     const base = {id:last.id, cash:last.cash, invest:last.invest};
     const A = Object.fromEntries(project(a, base, remain, false).map(r => [r.id, r.total]));
     const B = Object.fromEntries(project(a, base, remain, true).map(r => [r.id, r.total]));
-    A[last.id] = B[last.id] = last.cash + last.invest;
-    p1 = labels.map(id => A[id] ?? null); p2 = labels.map(id => B[id] ?? null);
-    endA = A[endId]; endB = B[endId];
+    const Cc = Object.fromEntries(project(a, base, remain, true, badOpts(a, last)).map(r => [r.id, r.total]));
+    A[last.id] = B[last.id] = Cc[last.id] = last.cash + last.invest;
+    p1 = labels.map(id => A[id] ?? null); p2 = labels.map(id => B[id] ?? null); p3 = labels.map(id => Cc[id] ?? null);
+    endA = A[endId]; endB = B[endId]; endC = Cc[endId];
   }
+  const sv = savingsCheck(a, snaps);
   $('#app').innerHTML = heroHTML() + `<main>
     <section class="card"><h2>将来予測と目標ライン</h2>
       <p class="note">${ymLabel(sid)}〜${ymLabel(endId)}。予測は最新の記録（${last ? ymLabel(last.id) : 'なし'}）から計算</p>
-      ${legendHTML([[C.invest,'実績'],[C.target,'目標ライン','dash'],[C.c3,'予測（順調）'],[C.cash,'予測（波を考慮）']])}
+      ${legendHTML([[C.invest,'実績'],[C.target,'目標ライン','dash'],[C.c3,'予測（順調）'],[C.cash,'予測（波を考慮）'],[C.minus,'予測（悲観）']])}
       <div class="chart" style="height:260px"><canvas id="cProj" aria-label="将来予測と目標ライン"></canvas></div>
       <table class="num" style="margin-top:10px"><tbody>
         <tr><td>目標（${ymLabel(endId)}）</td><td>${man(goal)}</td></tr>
         <tr><td>予測（順調）</td><td class="${endA>=goal?'plus':'minus'}">${endA!=null?man(endA):'—'}</td></tr>
         <tr><td>予測（波を考慮）</td><td class="${endB>=goal?'plus':'minus'}">${endB!=null?man(endB):'—'}</td></tr>
+        <tr><td>予測（悲観）<div class="cat">利回り年${pct(Math.min(BAD_RATE, num(a.returnRate)))}・3年後に−30%の暴落・臨時支出あり</div></td><td class="${endC>=goal?'plus':'minus'}">${endC!=null?man(endC):'—'}</td></tr>
       </tbody></table>
+      <p class="note">どの予測も「設定の余り（月${man(sv.assumedMonthly)}＋ボーナス）が毎月全額残る」前提です。下の「実績と前提の比較」で確かめてください。</p>
+    </section>
+    <section class="card"><h2>実績と前提の比較</h2>
+      ${sv.rows.length ? `<p class="note">貯めた額＝現金の増減＋投資の取得額の増減（値上がり・値下がりは除く）。設定の余りと比べる</p>
+      <table class="num"><thead><tr><th>月</th><th>貯めた額</th><th>前提</th><th>運用損益</th></tr></thead><tbody>
+        ${sv.rows.slice(-6).reverse().map(x => `<tr><td>${ymLabel(x.id)}</td><td class="${x.saved>=x.assumed?'plus':'minus'}">${signed(x.saved, man)}</td><td>${man(x.assumed)}</td><td class="${x.market>=0?'plus':'minus'}">${signed(x.market, man)}</td></tr>`).join('')}
+      </tbody><tfoot><tr><td>平均（${sv.rows.length}か月）</td><td class="${sv.avgSaved>=sv.avgAssumed?'plus':'minus'}">${signed(sv.avgSaved, man)}</td><td>${man(sv.avgAssumed)}</td><td></td></tr></tfoot></table>
+      <p class="note">${sv.avgSaved >= sv.avgAssumed ? '前提どおり、またはそれ以上に貯められています。' : `前提の${pct(sv.avgSaved/(sv.avgAssumed||1),0)}しか貯まっていません。設定の「世帯 月次支出」を実態に合わせると予測が現実に近づきます。`}</p>`
+      : `<p class="note">2か月分の記録（月次入力で保存したもの）がそろうと、毎月「実際に貯めた額」と設定の余り（月${man(sv.assumedMonthly)}）を比べて表示します。予測が楽観的すぎないかの確認に使います。</p>`}
     </section>
     <section class="card"><h2>月次の資産推移（実績）</h2>
       ${legendHTML([[C.cash,'現金'],[C.invest,'投資']])}
@@ -563,7 +594,8 @@ function viewTrend(){
       {label:'実績', data:labels.map(id => snapMap[id] ?? null), borderColor:C.invest, backgroundColor:C.invest, borderWidth:2, pointRadius:3, spanGaps:false},
       {label:'目標ライン', data:target, borderColor:C.target, borderDash:[6,4], borderWidth:2, pointRadius:0},
       {label:'予測（順調）', data:p1, borderColor:C.c3, borderWidth:2, pointRadius:0},
-      {label:'予測（波を考慮）', data:p2, borderColor:C.cash, borderWidth:2, pointRadius:0}]},
+      {label:'予測（波を考慮）', data:p2, borderColor:C.cash, borderWidth:2, pointRadius:0},
+      {label:'予測（悲観）', data:p3, borderColor:C.minus, borderDash:[3,3], borderWidth:2, pointRadius:0}]},
     options:{interaction:{mode:'index', intersect:false},
       plugins:{tooltip:{filter:i => i.parsed.y != null, callbacks:{label:ctx => ` ${ctx.dataset.label}：${man(ctx.parsed.y)}`}}},
       scales:{x:{grid:{display:false}, ticks:{maxTicksLimit:6, maxRotation:0, callback:function(v){ return this.getLabelForValue(v).replace(/\d+月$/,''); }}},
@@ -751,7 +783,7 @@ async function commit(){
   try {
     await apiPost({action:'saveCash', items:D.cash});
     await apiPost({action:'saveHoldings', items:D.holdings.map(h => ({...h, asOf:cur}))});
-    await apiPost({action:'saveSnapshot', doc:{id:cur, date:cur+'-01', cash, invest}});
+    await apiPost({action:'saveSnapshot', doc:{id:cur, date:cur+'-01', cash, invest, cost:Math.round(sum(D.holdings, h => h.cost))}});
     S.dirty = false;
     busy(false);
     await reload(`${ymLabel(cur)}分を反映しました`);
@@ -948,7 +980,7 @@ function calcExit(a){
   const stopYear = hb + p.exitStopInvestAge, stopId = `${stopYear}-${startM}`;
   const nh = nisaHoldings();
   const nisa0 = {cap:p.exitNisaCap, used:p.exitNisaUsed, taxVal:nh.taxVal, taxPrin:nh.taxPrin};
-  let fA = totals().total, fB = fA, endB = null, nisaFullId = null;
+  let fA = totals().total, fB = fA, fC = fA, endB = null, endC = null, nisaFullId = null;
   if (last){
     const m = monthsBetween(last.id, retireId), base = {id:last.id, cash:last.cash, invest:last.invest};
     fA = fB = last.cash + last.invest;
@@ -957,12 +989,15 @@ function calcExit(a){
       const pb = project(a, base, m, true, {stopId, nisa:nisa0});
       endB = pb[pb.length-1]; fB = endB.total;
       const hit = pb.find(x => x.nisa.used >= x.nisa.cap - 1); nisaFullId = hit ? hit.id : null;
+      const pc = project(a, base, m, true, {stopId, nisa:nisa0, ...badOpts(a, last, [addMonths(retireId, -12)])});
+      endC = pc[pc.length-1]; fC = endC.total;
     }
   }
   if (!endB){ const N = {...nisa0, val:fB - totals().cash - nisa0.taxVal}; endB = {cash:totals().cash, invest:fB - totals().cash, total:fB, nisa:N}; }
-  // リタイア後の年ごとの残高（波を考慮した予測から出発。名目で計算し、今の価値に直して表示）
-  const life = (() => {
-    const mi = num(a.returnRate), mc = num(a.cashRate), TAX = 0.20315;
+  if (!endC) endC = endB;
+  // リタイア後の年ごとの残高（予測から出発。名目で計算し、今の価値に直して表示）
+  const lifeFrom = (endB, mi) => {
+    const mc = num(a.cashRate), TAX = 0.20315;
     let cash = endB.cash, nv = endB.nisa ? endB.nisa.val : endB.invest, tv = endB.nisa ? endB.nisa.taxVal : 0, tp = endB.nisa ? endB.nisa.taxPrin : 0;
     const out = []; let emptyAge = null, taxPaid = 0;
     for (const row of rows){
@@ -979,7 +1014,8 @@ function calcExit(a){
       out.push({year:row.year, hAge:row.hAge, real:(cash + nv + tv) / f, nisaReal:nv / f, taxReal:tv / f, cashReal:cash / f});
     }
     return {out, emptyAge, taxPaid};
-  })();
+  };
+  const life = lifeFrom(endB, num(a.returnRate)), lifeC = lifeFrom(endC, Math.min(BAD_RATE, num(a.returnRate)));
   // 不足を埋める追加積立（月額・名目、想定利回りで複利。積立をやめる月まで）
   const short = Math.max(0, real*inf - fB), n = Math.max(1, monthsBetween(ym(now), stopId));
   const r = Math.pow(1 + num(a.returnRate), 1/12) - 1;
@@ -987,7 +1023,7 @@ function calcExit(a){
   return {p, E, Pfull, G, core, bridge, real, nominal:real*inf, inf, yrs, retireYear, fullYear,
     bridgeYears:Math.max(0, fullYear - retireYear), rows, wRetireYear, hEst, wEst, hPen, wPen,
     hSrc:p.exitHusbandPension > 0 ? '定期便' : '概算', wSrc:p.exitWifePension > 0 ? '定期便' : '概算', fA, fB, extraMonthly, hAge:thisYear-hb, wAge:thisYear-wb,
-    stopYear, endB, nisaFullId, life};
+    stopYear, endB, nisaFullId, life, fC, lifeC};
 }
 
 function viewExit(){
@@ -1075,6 +1111,7 @@ function drawExit(a){
         ${line('目標額', man(r.nominal))}
         ${line('予測（順調）', man(r.fA), '', okA?'plus':'minus')}
         ${line('予測（波を考慮）', man(r.fB), '', okB?'plus':'minus')}
+        ${line('予測（悲観）', man(r.fC), `利回り年${pct(Math.min(BAD_RATE, num(a.returnRate)))}、3年後とリタイア1年前に−30%`, r.fC >= r.nominal ? 'plus' : 'minus')}
         ${line('不足を埋める追加積立', r.extraMonthly > 0 ? '月 ' + yen(r.extraMonthly) : '不要', r.extraMonthly > 0 ? `波を考慮した予測が基準。${r.stopYear}年まで` : '', r.extraMonthly > 0 ? 'minus' : 'plus')}
         ${line('NISA枠を使い切る時期', r.nisaFullId ? r.nisaFullId.replace('-', '年') + '月' : '積立終了まで使い切らない', `生涯枠${man(r.p.exitNisaCap)}・使用済み${man(r.p.exitNisaUsed)}。売却で枠が戻る分は見ていない`)}
         ${r.endB && r.endB.nisa ? line('リタイア時の内訳（波を考慮）', `NISA ${man(r.endB.nisa.val)}／課税 ${man(r.endB.nisa.taxVal)}／現金 ${man(r.endB.cash)}`) : ''}
@@ -1086,6 +1123,7 @@ function drawExit(a){
       <p class="note">波を考慮した予測から出発。毎年の不足分を「現金 → 課税口座（利益に約20%の税）→ NISA」の順に取り崩し、残りは設定の利回りで運用する想定</p>
       <div class="grid2" style="margin:0 0 10px">
         <div class="kpi" style="box-shadow:none;background:var(--chip)"><div class="k">資産がもつ年齢（夫）</div><div class="v num ${r.life.emptyAge ? 'minus' : 'plus'}">${r.life.emptyAge ? r.life.emptyAge + '歳で不足' : r.p.exitEndAge + '歳まで足りる'}</div></div>
+        <div class="kpi" style="box-shadow:none;background:var(--chip)"><div class="k">悲観シナリオでは</div><div class="v num ${r.lifeC.emptyAge ? 'minus' : 'plus'}">${r.lifeC.emptyAge ? r.lifeC.emptyAge + '歳で不足' : r.p.exitEndAge + '歳まで足りる'}</div><div class="d">利回り年${pct(Math.min(BAD_RATE, num(a.returnRate)))}・暴落2回</div></div>
         <div class="kpi" style="box-shadow:none;background:var(--chip)"><div class="k">${r.p.exitEndAge}歳時点の残り</div><div class="v num">${man(Math.max(0, r.life.out.length ? r.life.out[r.life.out.length-1].real : 0))}</div><div class="d">取り崩しの税 計${man(r.life.taxPaid)}（名目）</div></div>
       </div>
       ${legendHTML([[C.invest,'NISA'],[C.c4,'課税口座'],[C.cash,'現金']])}
